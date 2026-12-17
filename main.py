@@ -3,9 +3,11 @@
 Queue-driven bitmask propagation: each cell holds a mask of the
 values still possible there. A singleton cell removes its value
 from every row/column peer; an inequality a < b trims a below b's
-largest possible value and b above a's smallest. When propagation
-stalls, branch on the cell with the fewest candidates (MRV),
-copying the mask list. Reads the batch from the only file in
+largest possible value and b above a's smallest. When the queue
+drains, a hidden-single sweep over every row and column assigns
+any value that fits in only one cell, then propagation resumes.
+When both stall, branch on the cell with the fewest candidates
+(MRV), copying the mask list. Reads the batch from the only file in
 MAKEFUN_INPUT_DIR (fallback /input) and writes the solved grids
 to the matching file in MAKEFUN_OUTPUT_DIR (fallback /output).
 """
@@ -16,6 +18,7 @@ import sys
 sys.setrecursionlimit(10000)
 
 _PEERS = {}
+_UNITS = {}
 
 
 def peers_for(n):
@@ -31,10 +34,48 @@ def peers_for(n):
     return peers
 
 
-def propagate(masks, peers, greater, smaller, queue):
+def units_for(n):
+    units = _UNITS.get(n)
+    if units is None:
+        units = [[r * n + c for c in range(n)] for r in range(n)]
+        units += [[r * n + c for r in range(n)] for c in range(n)]
+        _UNITS[n] = units
+    return units
+
+
+def propagate(masks, peers, greater, smaller, queue, units, n):
     inqueue = bytearray(len(masks))
-    for i in queue:
-        inqueue[i] = 1
+    while True:
+        for i in queue:
+            inqueue[i] = 1
+        if not _drain(masks, peers, greater, smaller, queue, inqueue):
+            return False
+        # Hidden singles: a value that fits in one cell of a row or
+        # column belongs there. This prunes far more search than it
+        # costs on minimal-clue grids.
+        changed = []
+        for unit in units:
+            for v in range(n):
+                bit = 1 << v
+                count = 0
+                last = -1
+                for i in unit:
+                    if masks[i] & bit:
+                        count += 1
+                        last = i
+                        if count > 1:
+                            break
+                if count == 0:
+                    return False
+                if count == 1 and masks[last] != bit:
+                    masks[last] = bit
+                    changed.append(last)
+        if not changed:
+            return True
+        queue = changed
+
+
+def _drain(masks, peers, greater, smaller, queue, inqueue):
     while queue:
         i = queue.pop()
         inqueue[i] = 0
@@ -77,7 +118,7 @@ def propagate(masks, peers, greater, smaller, queue):
     return True
 
 
-def solve(masks, peers, greater, smaller):
+def solve(masks, peers, greater, smaller, units, n):
     # Pick the open cell with the fewest candidates.
     best = -1
     best_count = 99
@@ -96,8 +137,8 @@ def solve(masks, peers, greater, smaller):
         m ^= bit
         trial = masks[:]
         trial[best] = bit
-        if propagate(trial, peers, greater, smaller, [best]):
-            solved = solve(trial, peers, greater, smaller)
+        if propagate(trial, peers, greater, smaller, [best], units, n):
+            solved = solve(trial, peers, greater, smaller, units, n)
             if solved is not None:
                 return solved
     return None
@@ -112,9 +153,10 @@ def solve_puzzle(n, grid, ineqs):
         greater[a].append(b)
         smaller[b].append(a)
     peers = peers_for(n)
-    if not propagate(masks, peers, greater, smaller, list(range(n * n))):
+    units = units_for(n)
+    if not propagate(masks, peers, greater, smaller, list(range(n * n)), units, n):
         raise ValueError("unsatisfiable puzzle")
-    solved = solve(masks, peers, greater, smaller)
+    solved = solve(masks, peers, greater, smaller, units, n)
     if solved is None:
         raise ValueError("unsatisfiable puzzle")
     return [m.bit_length() for m in solved]
